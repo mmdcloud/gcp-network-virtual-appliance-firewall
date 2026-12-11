@@ -300,6 +300,10 @@ variable "fw_image" {
   type        = string
   default     = null
   description = "Self-link of the pfSense (Marketplace) or OPNsense (imported custom) image. Ignored for linux."
+  validation {
+    condition     = var.fw_flavor == "linux" || var.fw_image != null
+    error_message = "var.fw_image must be set when var.fw_flavor is pfsense or opnsense."
+  }
 }
 
 variable "fw_machine_type" {

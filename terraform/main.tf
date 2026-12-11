@@ -206,7 +206,31 @@ module "hub_vpc" {
       ip_cidr_range            = var.mig_subnet_cidr
     }
   ]
-  firewall_data = []
+  firewall_data = [
+    {
+      name          = "fw-nva-allow-healthcheck"
+      direction     = "INGRESS"
+      source_ranges = local.hc_ranges
+      target_tags   = [local.fw_tag]
+      allow_list = [
+        {
+          protocol = "tcp"
+          ports    = [tostring(var.fw_health_check_port)]
+        }
+      ]
+    },
+    {
+      name          = "fw-nva-allow-transit"
+      direction     = "INGRESS"
+      source_ranges = var.fw_internal_supernets
+      target_tags   = [local.fw_tag]
+      allow_list = [
+        {
+          protocol = "all"
+        }
+      ]
+    }
+  ]
 }
 
 ###############################################################################
@@ -303,34 +327,40 @@ locals {
 }
 
 # ---------------------------- untrusted VPC + NAT ---------------------------
-resource "google_compute_network" "fw_untrusted" {
-  project                 = var.project_id
-  name                    = "fw-untrusted-vpc"
+module "fw_untrusted" {
+  source                  = "./modules/vpc"
+  vpc_name                = "fw-untrusted-vpc"
   auto_create_subnetworks = false
   routing_mode            = "REGIONAL"
   mtu                     = 1460
-}
-
-resource "google_compute_subnetwork" "fw_untrusted" {
-  project                  = var.project_id
-  name                     = "fw-untrusted-subnet"
-  region                   = var.region
-  network                  = google_compute_network.fw_untrusted.id
-  ip_cidr_range            = var.fw_untrusted_cidr
-  private_ip_google_access = true
-
-  log_config {
-    aggregation_interval = "INTERVAL_5_SEC"
-    flow_sampling        = 0.5
-    metadata             = "INCLUDE_ALL_METADATA"
-  }
-}
-
-resource "google_compute_router" "fw" {
-  project = var.project_id
-  name    = "fw-untrusted-router"
-  region  = var.region
-  network = google_compute_network.fw_untrusted.id
+  subnets = [
+    {
+      name                     = "fw-untrusted-subnet"
+      region                   = var.region
+      ip_cidr_range            = var.fw_untrusted_cidr
+      private_ip_google_access = true
+      log_config = {
+        aggregation_interval = "INTERVAL_5_SEC"
+        flow_sampling        = 0.5
+        metadata             = "INCLUDE_ALL_METADATA"
+      }
+    }
+  ]
+  # IAP TCP forwarding only reaches nic0 -> that's why mgmt lives on untrusted
+  firewall_data = [
+    {
+      name          = "fw-nva-allow-iap"
+      direction     = "INGRESS"
+      source_ranges = local.iap_range
+      target_tags   = [local.fw_tag]
+      allow_list = [
+        {
+          protocol = "tcp"
+          ports    = ["22", "443"]
+        }
+      ]
+    }
+  ]
 }
 
 # static egress IPs = allow-listable by partners
@@ -342,11 +372,18 @@ resource "google_compute_address" "fw_nat" {
   address_type = "EXTERNAL"
 }
 
-resource "google_compute_router_nat" "fw" {
-  project                            = var.project_id
-  name                               = "fw-untrusted-nat"
-  router                             = google_compute_router.fw.name
-  region                             = var.region
+module "fw_cloud_nat" {
+  source = "./modules/cloud-nat"
+
+  project_id = var.project_id
+  region     = var.region
+
+  create_router = true
+  router        = "fw-untrusted-router"
+  network       = module.fw_untrusted.vpc_id
+  type          = "PUBLIC"
+  name          = "fw-untrusted-nat"
+
   nat_ip_allocate_option             = "MANUAL_ONLY"
   nat_ips                            = google_compute_address.fw_nat[*].self_link
   source_subnetwork_ip_ranges_to_nat = "ALL_SUBNETWORKS_ALL_IP_RANGES"
@@ -357,10 +394,8 @@ resource "google_compute_router_nat" "fw" {
   min_ports_per_vm                    = 8192
   max_ports_per_vm                    = 65536
 
-  log_config {
-    enable = true
-    filter = "ERRORS_ONLY"
-  }
+  log_config_enable = true
+  log_config_filter = "ERRORS_ONLY"
 }
 
 # --------------------------------- instances --------------------------------
@@ -384,7 +419,7 @@ resource "google_compute_address" "fw_untrusted_ip" {
   name         = "${each.key}-untrusted-ip"
   region       = var.region
   address_type = "INTERNAL"
-  subnetwork   = google_compute_subnetwork.fw_untrusted.id
+  subnetwork   = module.fw_untrusted.subnet_ids["fw-untrusted-subnet"]
 }
 
 resource "google_compute_address" "fw_trusted_ip" {
@@ -396,10 +431,11 @@ resource "google_compute_address" "fw_trusted_ip" {
   subnetwork   = local.trusted_subnet
 }
 
-resource "google_compute_instance" "fw" {
+module "fw" {
+  source   = "./modules/compute"
   for_each = local.fw_nodes
 
-  project        = var.project_id
+  project_id     = var.project_id
   name           = each.key
   zone           = each.value
   machine_type   = var.fw_machine_type
@@ -410,59 +446,51 @@ resource "google_compute_instance" "fw" {
   deletion_protection       = true
   allow_stopping_for_update = true
 
-  boot_disk {
-    initialize_params {
-      image = var.fw_flavor == "linux" ? data.google_compute_image.ubuntu_2404.self_link : var.fw_image
-      size  = 40
-      type  = "pd-ssd"
+  boot_disk = {
+    image = var.fw_flavor == "linux" ? data.google_compute_image.ubuntu_2404.self_link : var.fw_image
+    size  = 40
+    type  = "pd-ssd"
+  }
+
+  network_interfaces = [
+    # nic0 = untrusted (IAP + default route live here)
+    {
+      subnetwork = module.fw_untrusted.subnet_ids["fw-untrusted-subnet"]
+      network_ip = google_compute_address.fw_untrusted_ip[each.key].address
+      nic_type   = "VIRTIO_NET" # FreeBSD-based images: stay off gVNIC
+    },
+    # nic1 = trusted (ILB backend NIC)
+    {
+      subnetwork = local.trusted_subnet
+      network_ip = google_compute_address.fw_trusted_ip[each.key].address
+      nic_type   = "VIRTIO_NET"
     }
-  }
-
-  # nic0 = untrusted (IAP + default route live here)
-  network_interface {
-    subnetwork = google_compute_subnetwork.fw_untrusted.id
-    network_ip = google_compute_address.fw_untrusted_ip[each.key].address
-    nic_type   = "VIRTIO_NET" # FreeBSD-based images: stay off gVNIC
-  }
-
-  # nic1 = trusted (ILB backend NIC)
-  network_interface {
-    subnetwork = local.trusted_subnet
-    network_ip = google_compute_address.fw_trusted_ip[each.key].address
-    nic_type   = "VIRTIO_NET"
-  }
+  ]
 
   metadata = {
     serial-port-enable = "TRUE" # only console you have on FreeBSD images
   }
   metadata_startup_script = var.fw_flavor == "linux" ? local.fw_linux_startup : null
 
-  service_account {
+  service_account = {
     email  = google_service_account.fw.email
     scopes = ["cloud-platform"]
   }
 
-  shielded_instance_config {
+  shielded_instance_config = {
     enable_secure_boot          = var.fw_flavor == "linux" # FreeBSD: no secure boot
     enable_vtpm                 = true
     enable_integrity_monitoring = true
   }
 
-  scheduling {
+  scheduling = {
     automatic_restart   = true
     on_host_maintenance = "MIGRATE"
   }
 
-  lifecycle {
-    precondition {
-      condition     = var.fw_flavor == "linux" || var.fw_image != null
-      error_message = "var.fw_image must be set when var.fw_flavor is pfsense or opnsense."
-    }
-  }
-
   depends_on = [
     google_project_iam_member.fw,
-    google_compute_router_nat.fw,
+    module.fw_cloud_nat,
   ]
 }
 
@@ -474,7 +502,7 @@ resource "google_compute_instance_group" "fw" {
   name      = "${each.key}-ig"
   zone      = each.value
   network   = local.trusted_network
-  instances = [google_compute_instance.fw[each.key].self_link]
+  instances = [module.fw[each.key].self_link]
 }
 
 # ---------------------- internal passthrough NLB (next hop) ------------------
@@ -579,47 +607,4 @@ resource "google_compute_network_peering" "spoke_to_hub" {
   import_custom_routes = true # pulls the ILB next-hop routes into the spoke
 
   depends_on = [google_compute_network_peering.hub_to_spoke]
-}
-
-# -------------------------------- firewall rules ----------------------------
-resource "google_compute_firewall" "fw_allow_hc" {
-  project       = var.project_id
-  name          = "fw-nva-allow-healthcheck"
-  network       = local.trusted_network
-  direction     = "INGRESS"
-  source_ranges = local.hc_ranges
-  target_tags   = [local.fw_tag]
-
-  allow {
-    protocol = "tcp"
-    ports    = [tostring(var.fw_health_check_port)]
-  }
-}
-
-resource "google_compute_firewall" "fw_allow_transit" {
-  project       = var.project_id
-  name          = "fw-nva-allow-transit"
-  network       = local.trusted_network
-  direction     = "INGRESS"
-  source_ranges = var.fw_internal_supernets
-  target_tags   = [local.fw_tag]
-
-  allow {
-    protocol = "all"
-  }
-}
-
-# IAP TCP forwarding only reaches nic0 -> that's why mgmt lives on untrusted
-resource "google_compute_firewall" "fw_allow_iap" {
-  project       = var.project_id
-  name          = "fw-nva-allow-iap"
-  network       = google_compute_network.fw_untrusted.id
-  direction     = "INGRESS"
-  source_ranges = local.iap_range
-  target_tags   = [local.fw_tag]
-
-  allow {
-    protocol = "tcp"
-    ports    = ["22", "443"]
-  }
 }
