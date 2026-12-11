@@ -317,7 +317,7 @@ variable "instance_description" {
 }
 variable "key_revocation_action_type" {
   type    = string
-  default = ""
+  default = null
 }
 variable "resource_policies" {
   type    = list(string)

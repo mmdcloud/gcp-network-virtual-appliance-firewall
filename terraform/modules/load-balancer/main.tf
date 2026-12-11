@@ -715,6 +715,8 @@ resource "google_compute_forwarding_rule" "http" {
   load_balancing_scheme = "INTERNAL_MANAGED"
   allow_global_access   = var.allow_global_access
   labels                = var.labels
+
+  depends_on = [google_compute_subnetwork.proxy_only]
 }
 
 ############################################
@@ -824,6 +826,8 @@ resource "google_compute_forwarding_rule" "https" {
   load_balancing_scheme = "INTERNAL_MANAGED"
   allow_global_access   = var.allow_global_access
   labels                = var.labels
+
+  depends_on = [google_compute_subnetwork.proxy_only]
 }
 
 ############################################
